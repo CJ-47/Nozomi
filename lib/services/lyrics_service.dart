@@ -159,13 +159,13 @@ class LyricsService {
     return parsed;
   }
 
-  /// Helper to format a [TrackItem] from a filename ("Artist - Title.mp3").
+  /// Helper to format a [TrackItem] from a filename ("Title - Artist.mp3").
   static TrackItem trackFromFilePath(String filePath) {
     final baseName = p.basenameWithoutExtension(filePath);
     final parts = baseName.split(' - ');
-    final artist = parts.length > 1 ? parts.first.trim() : 'Unknown Artist';
-    final title =
-        parts.length > 1 ? parts.sublist(1).join(' - ').trim() : baseName;
+    final title = parts.length > 1 ? parts.first.trim() : baseName;
+    final artist =
+        parts.length > 1 ? parts.sublist(1).join(' - ').trim() : 'Unknown Artist';
     return TrackItem(
       path: filePath,
       title: title.isEmpty ? baseName : title,

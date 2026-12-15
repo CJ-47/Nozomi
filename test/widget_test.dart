@@ -299,6 +299,19 @@ void main() {
       await tester.tap(find.text('I was listening to the ocean'));
       await tester.pump();
       expect(fakePlayer.seeks, contains(const Duration(seconds: 1)));
+
+      // Desktop sidebar exposes Artists and Search views
+      await tester.tap(find.text('Artists'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('All Artists'), findsNothing);
+      expect(find.text('Aurora'), findsWidgets);
+
+      await tester.tap(find.text('Search'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        find.widgetWithText(TextField, 'Songs, playlists, or artists...'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('toggles between AMOLED dark mode and Azure light mode',
@@ -377,13 +390,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
 
       NavigationBar navBar = tester.widget(find.byType(NavigationBar));
+      expect(navBar.destinations.length, 5);
       expect(navBar.selectedIndex, 0); // Starts on Songs
       expect(
         (navBar.destinations[1] as NavigationDestination).label,
         'Lyrics',
       );
 
-      // Tapping a song switches to Lyrics (middle tab, index 1)
+      // Tapping a song switches to Lyrics (index 1)
       await tester.tap(find.text('Runaway'));
       await tester.pump(const Duration(milliseconds: 100));
       navBar = tester.widget(find.byType(NavigationBar));
@@ -395,22 +409,134 @@ void main() {
       navBar = tester.widget(find.byType(NavigationBar));
       expect(navBar.selectedIndex, 0);
 
+      // Tapping the bottom mini-player bar opens Lyrics (index 1)
+      await tester.tap(find.text('Runaway').last);
+      await tester.pump(const Duration(milliseconds: 100));
+      navBar = tester.widget(find.byType(NavigationBar));
+      expect(navBar.selectedIndex, 1);
+
       await tester.tap(find.text('Library'));
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('Add Files'), findsOneWidget);
       expect(find.text('Load Playlist'), findsOneWidget);
 
-      // Swipe left on bottom NavigationBar goes left (Library 2 -> Lyrics 1 -> Songs 0)
-      await tester.fling(find.byType(NavigationBar), const Offset(-200, 0), 800);
-      await tester.pump(const Duration(milliseconds: 100));
-      navBar = tester.widget(find.byType(NavigationBar));
-      expect(navBar.selectedIndex, 1);
-
-      // Swipe right on bottom NavigationBar goes right (Lyrics 1 -> Library 2)
+      // Swipe right on bottom NavigationBar moves Library (2) -> Artists (3)
       await tester.fling(find.byType(NavigationBar), const Offset(200, 0), 800);
       await tester.pump(const Duration(milliseconds: 100));
       navBar = tester.widget(find.byType(NavigationBar));
-      expect(navBar.selectedIndex, 2);
+      expect(navBar.selectedIndex, 3);
+      expect(find.text('Aurora'), findsWidgets);
+
+      // Swipe right moves Artists (3) -> Search (4)
+      await tester.fling(find.byType(NavigationBar), const Offset(200, 0), 800);
+      await tester.pump(const Duration(milliseconds: 100));
+      navBar = tester.widget(find.byType(NavigationBar));
+      expect(navBar.selectedIndex, 4);
+
+      // Swipe right wraps circularly Search (4) -> Songs (0)
+      await tester.fling(find.byType(NavigationBar), const Offset(200, 0), 800);
+      await tester.pump(const Duration(milliseconds: 100));
+      navBar = tester.widget(find.byType(NavigationBar));
+      expect(navBar.selectedIndex, 0);
+
+      // Swipe left wraps circularly Songs (0) -> Search (4)
+      await tester.fling(find.byType(NavigationBar), const Offset(-200, 0), 800);
+      await tester.pump(const Duration(milliseconds: 100));
+      navBar = tester.widget(find.byType(NavigationBar));
+      expect(navBar.selectedIndex, 4);
+
+      // Search filters songs by title/artist
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Songs, playlists, or artists...'),
+        'Aurora',
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Runaway'), findsWidgets);
+    });
+
+    testWidgets('renders compact landscape layout with NavigationRail',
+        (tester) async {
+      tester.view.physicalSize = const Size(915, 412);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final storage = InMemoryLibraryStorage(
+        state: const LibraryState(
+          tracks: [
+            TrackItem(
+              path: r'C:\Music\Aurora - Runaway.mp3',
+              title: 'Runaway',
+              artist: 'Aurora',
+            ),
+          ],
+          playlists: [],
+        ),
+      );
+      final fakePlayer = FakeAudioPlayerAdapter();
+      final lyricsService = LyricsService(storage: storage);
+
+      await tester.pumpWidget(
+        SpotifyLyricsApp(
+          playerAdapter: fakePlayer,
+          storage: storage,
+          lyricsService: lyricsService,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byType(NavigationRail), findsOneWidget);
+      final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
+      expect(rail.destinations.length, 5);
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.text('Runaway'), findsOneWidget);
+    });
+
+    testWidgets('Repeat One automatically replays track on completion',
+        (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const trackPath = r'C:\Music\Runaway - Aurora.mp3';
+      final storage = InMemoryLibraryStorage(
+        state: const LibraryState(
+          tracks: [
+            TrackItem(path: trackPath, title: 'Runaway', artist: 'Aurora'),
+          ],
+          playlists: [],
+        ),
+      );
+      final fakePlayer = FakeAudioPlayerAdapter();
+      final lyricsService = LyricsService(storage: storage);
+
+      await tester.pumpWidget(
+        SpotifyLyricsApp(
+          playerAdapter: fakePlayer,
+          storage: storage,
+          lyricsService: lyricsService,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Play track
+      await tester.tap(find.text('Runaway'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fakePlayer.openedPaths, [trackPath]);
+
+      // Cycle Repeat: Off -> All -> One
+      await tester.tap(find.byTooltip('Repeat: Off'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('Repeat: All'));
+      await tester.pump();
+      expect(find.byTooltip('Repeat: One'), findsOneWidget);
+
+      // Completing the track replays it automatically
+      fakePlayer.emitCompleted();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fakePlayer.openedPaths, [trackPath, trackPath]);
+      expect(fakePlayer.isPlaying, isTrue);
     });
 
     testWidgets('supports swipe to remove track and Delete All with confirmation',

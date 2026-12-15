@@ -11,6 +11,7 @@ class LyricsStage extends StatefulWidget {
   final String statusMessage;
   final Color backdropColor;
   final bool isExpanded;
+  final bool isVisible;
   final ValueChanged<Duration> onSeekToLine;
   final VoidCallback onLoadLrcFile;
   final VoidCallback onEditLyrics;
@@ -26,6 +27,7 @@ class LyricsStage extends StatefulWidget {
     required this.statusMessage,
     required this.backdropColor,
     required this.isExpanded,
+    this.isVisible = true,
     required this.onSeekToLine,
     required this.onLoadLrcFile,
     required this.onEditLyrics,
@@ -37,9 +39,32 @@ class LyricsStage extends StatefulWidget {
   State<LyricsStage> createState() => _LyricsStageState();
 }
 
-class _LyricsStageState extends State<LyricsStage> {
+class _LyricsStageState extends State<LyricsStage> with WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
   final Map<int, GlobalKey> _lineKeys = {};
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (widget.isVisible && (widget.lyricsData?.isSynced ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToActiveLine());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && widget.isVisible) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToActiveLine());
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (widget.isVisible && (widget.lyricsData?.isSynced ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToActiveLine());
+    }
+  }
 
   @override
   void didUpdateWidget(covariant LyricsStage oldWidget) {
@@ -51,8 +76,11 @@ class _LyricsStageState extends State<LyricsStage> {
     }
 
     final isSynced = widget.lyricsData?.isSynced ?? false;
+    final becameVisible = !oldWidget.isVisible && widget.isVisible;
     if (isSynced &&
-        (oldWidget.activeLyricIndex != widget.activeLyricIndex ||
+        widget.isVisible &&
+        (becameVisible ||
+            oldWidget.activeLyricIndex != widget.activeLyricIndex ||
             oldWidget.lyricsData != widget.lyricsData)) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToActiveLine());
     }
@@ -60,6 +88,7 @@ class _LyricsStageState extends State<LyricsStage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _scrollController.dispose();
     super.dispose();
   }
@@ -69,7 +98,10 @@ class _LyricsStageState extends State<LyricsStage> {
   }
 
   void _scrollToActiveLine() {
-    if (!mounted) return;
+    if (!mounted || !widget.isVisible) return;
+    final lyrics = widget.lyricsData;
+    if (lyrics == null || !lyrics.isSynced || lyrics.isEmpty) return;
+
     final activeContext = _lineKeys[widget.activeLyricIndex]?.currentContext;
     if (activeContext != null) {
       Scrollable.ensureVisible(
@@ -78,6 +110,29 @@ class _LyricsStageState extends State<LyricsStage> {
         curve: Curves.easeOutCubic,
         alignment: 0.42,
       );
+      return;
+    }
+
+    // Active line is outside the built ListView.builder viewport: jump near it
+    // first so its widget builds, then refine with Scrollable.ensureVisible.
+    if (_scrollController.hasClients) {
+      final maxExtent = _scrollController.position.maxScrollExtent;
+      final ratio = widget.activeLyricIndex / lyrics.lines.length;
+      final estimatedOffset = (ratio * maxExtent).clamp(0.0, maxExtent);
+      _scrollController.jumpTo(estimatedOffset);
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !widget.isVisible) return;
+        final builtContext = _lineKeys[widget.activeLyricIndex]?.currentContext;
+        if (builtContext != null) {
+          Scrollable.ensureVisible(
+            builtContext,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOutCubic,
+            alignment: 0.42,
+          );
+        }
+      });
     }
   }
 
@@ -147,11 +202,14 @@ class _LyricsStageState extends State<LyricsStage> {
     TrackItem? track,
     LyricsData? lyrics,
   ) {
+    final isCompact = MediaQuery.sizeOf(context).height < 520;
     return Container(
       color: colors.panelBackground.withValues(
         alpha: colors.isDark ? 0.55 : 0.88,
       ),
-      padding: const EdgeInsets.fromLTRB(20, 14, 12, 12),
+      padding: isCompact
+          ? const EdgeInsets.fromLTRB(14, 6, 8, 6)
+          : const EdgeInsets.fromLTRB(20, 14, 12, 12),
       child: Row(
         children: [
           Expanded(
@@ -163,7 +221,7 @@ class _LyricsStageState extends State<LyricsStage> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 16,
+                    fontSize: isCompact ? 14 : 16,
                     fontWeight: FontWeight.bold,
                     color: colors.textPrimary,
                   ),
@@ -219,8 +277,8 @@ class _LyricsStageState extends State<LyricsStage> {
 
     if (lyrics == null || lyrics.isEmpty) {
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -267,11 +325,15 @@ class _LyricsStageState extends State<LyricsStage> {
     }
 
     final lines = lyrics.lines;
-    final horizontalPad = widget.isExpanded ? 64.0 : 28.0;
+    final isCompact = MediaQuery.sizeOf(context).height < 520;
+    final horizontalPad = widget.isExpanded ? 64.0 : (isCompact ? 18.0 : 28.0);
 
     return ListView.builder(
       controller: _scrollController,
-      padding: EdgeInsets.symmetric(horizontal: horizontalPad, vertical: 80),
+      padding: EdgeInsets.symmetric(
+        horizontal: horizontalPad,
+        vertical: isCompact ? 20 : 80,
+      ),
       itemCount: lines.length + (lyrics.isSynced ? 0 : 1),
       itemBuilder: (context, index) {
         if (!lyrics.isSynced && index == 0) {
@@ -305,14 +367,14 @@ class _LyricsStageState extends State<LyricsStage> {
                     : colors.lyricsUpcoming;
 
         final fontSize = !lyrics.isSynced
-            ? (widget.isExpanded ? 24.0 : 18.0)
+            ? (isCompact ? 15.0 : (widget.isExpanded ? 24.0 : 18.0))
             : isActive
-                ? (widget.isExpanded ? 34.0 : 26.0)
-                : (widget.isExpanded ? 26.0 : 20.0);
+                ? (isCompact ? 21.0 : (widget.isExpanded ? 34.0 : 26.0))
+                : (isCompact ? 15.5 : (widget.isExpanded ? 26.0 : 20.0));
 
         return Container(
           key: _keyForIndex(lineIndex),
-          padding: const EdgeInsets.symmetric(vertical: 10),
+          padding: EdgeInsets.symmetric(vertical: isCompact ? 6 : 10),
           child: MouseRegion(
             cursor: lyrics.isSynced
                 ? SystemMouseCursors.click
