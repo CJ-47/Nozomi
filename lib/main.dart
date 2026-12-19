@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -212,8 +213,10 @@ class _PlayerShellState extends State<PlayerShell> {
     _player.setVolume(_volume);
     _bindPlayerStreams();
     _loadSavedLibrary();
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isWindows) {
       _initAndroidMediaNotification();
+    }
+    if (Platform.isAndroid) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _requestAndroidStoragePermission();
       });
@@ -243,7 +246,7 @@ class _PlayerShellState extends State<PlayerShell> {
   }
 
   Future<void> _syncAndroidNotification() async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isWindows) return;
     final track = _currentTrack;
     try {
       if (track == null) {
@@ -351,7 +354,7 @@ class _PlayerShellState extends State<PlayerShell> {
 
   @override
   void dispose() {
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isWindows) {
       _mediaNotificationChannel.setMethodCallHandler(null);
       unawaited(_mediaNotificationChannel.invokeMethod('clear').catchError((_) {}));
     }
@@ -3401,40 +3404,62 @@ class _PlayerShellState extends State<PlayerShell> {
                   }),
                 ),
                 const SizedBox(width: 4),
-                IconButton(
-                  tooltip: _volume == 0 ? 'Unmute' : 'Mute',
-                  icon: Icon(
-                    _volume == 0
-                        ? Icons.volume_off
-                        : _volume < 45
-                            ? Icons.volume_down
-                            : Icons.volume_up,
-                    size: 20,
-                    color: colors.textSecondary,
-                  ),
-                  onPressed: () {
-                    setState(() {
-                      if (_volume > 0) {
-                        _lastNonZeroVolume = _volume;
-                        _volume = 0;
-                      } else {
-                        _volume = _lastNonZeroVolume;
-                      }
-                    });
-                    _player.setVolume(_volume);
+                Listener(
+                  onPointerSignal: (event) {
+                    if (event is PointerScrollEvent) {
+                      final delta = event.scrollDelta.dy < 0 ? 5.0 : -5.0;
+                      final next = (_volume + delta).clamp(0.0, 100.0);
+                      setState(() {
+                        _volume = next;
+                        if (_volume > 0) _lastNonZeroVolume = _volume;
+                      });
+                      _player.setVolume(next);
+                    }
                   },
-                ),
-                SizedBox(
-                  width: 105,
-                  child: Slider(
-                    value: _volume,
-                    min: 0,
-                    max: 100,
-                    activeColor: colors.accent,
-                    onChanged: (val) {
-                      setState(() => _volume = val);
-                      _player.setVolume(val);
-                    },
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip:
+                            '${_volume == 0 ? 'Unmute' : 'Mute'} (${_volume.round()}%)',
+                        icon: Icon(
+                          _volume == 0
+                              ? Icons.volume_off
+                              : _volume < 45
+                                  ? Icons.volume_down
+                                  : Icons.volume_up,
+                          size: 20,
+                          color: colors.textSecondary,
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            if (_volume > 0) {
+                              _lastNonZeroVolume = _volume;
+                              _volume = 0;
+                            } else {
+                              _volume = _lastNonZeroVolume;
+                            }
+                          });
+                          _player.setVolume(_volume);
+                        },
+                      ),
+                      SizedBox(
+                        width: 105,
+                        child: Slider(
+                          value: _volume,
+                          min: 0,
+                          max: 100,
+                          activeColor: colors.accent,
+                          onChanged: (val) {
+                            setState(() {
+                              _volume = val;
+                              if (_volume > 0) _lastNonZeroVolume = _volume;
+                            });
+                            _player.setVolume(val);
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],

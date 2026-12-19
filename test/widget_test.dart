@@ -48,6 +48,14 @@ class FakeAudioPlayerAdapter implements AudioPlayerAdapter {
   }
 
   @override
+  Future<void> play() async {
+    if (!isPlaying) {
+      isPlaying = true;
+      _playingController.add(true);
+    }
+  }
+
+  @override
   Future<void> playOrPause() async {
     isPlaying = !isPlaying;
     _playingController.add(isPlaying);
