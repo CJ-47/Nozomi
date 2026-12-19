@@ -736,66 +736,86 @@ class _PlayerShellState extends State<PlayerShell> {
         dialogTitle: 'Save Playlist',
         fileName: '$baseName.m3u8',
         type: FileType.custom,
-        allowedExtensions: const ['m3u8', 'm3u', 'json'],
+        allowedExtensions: const ['m3u8'],
       );
       if (outputPath == null) return;
 
-      final isJson = p.extension(outputPath).toLowerCase() == '.json';
-      final content = isJson
-          ? PlaylistIO.serializeJson(playlist, tracksByPath)
-          : PlaylistIO.serializeM3u(playlist, tracksByPath);
+      final targetPath = p.extension(outputPath).toLowerCase() == '.m3u8'
+          ? outputPath
+          : '$outputPath.m3u8';
+      final content = PlaylistIO.serializeM3u(playlist, tracksByPath);
 
-      await File(outputPath).writeAsString(content);
+      await File(targetPath).writeAsString(content);
 
       if (!mounted) return;
-      _showToast('Saved "${playlist.name}" to ${p.basename(outputPath)}');
+      _showToast('Saved "${playlist.name}" to ${p.basename(targetPath)}');
     } catch (_) {
       _showToast('Could not save playlist to the selected location.');
     }
   }
 
   Future<void> _loadPlaylistFromFile() async {
-    final result = await FilePicker.platform.pickFiles(
-      dialogTitle: 'Load Playlist',
-      type: FileType.custom,
-      allowedExtensions: const ['m3u8', 'm3u', 'json'],
-    );
-    final filePath = result?.files.single.path;
-    if (filePath == null) return;
+    try {
+      final useAnyType = Platform.isAndroid || Platform.isIOS;
+      final result = await FilePicker.platform.pickFiles(
+        dialogTitle: 'Load Playlist',
+        type: useAnyType ? FileType.any : FileType.custom,
+        allowedExtensions: useAnyType ? null : const ['m3u8'],
+        withData: useAnyType,
+      );
+      if (result == null || result.files.isEmpty) return;
 
-    final raw = await File(filePath).readAsString();
-    final parsed = PlaylistIO.parsePlaylistContent(raw, filePath: filePath);
-
-    final existingByPath = {for (final t in _library) t.path: t};
-    final newlyAdded = <TrackItem>[];
-    for (final track in parsed.tracks) {
-      if (!existingByPath.containsKey(track.path)) {
-        existingByPath[track.path] = track;
-        newlyAdded.add(track);
+      final picked = result.files.single;
+      final ext = p.extension(picked.name).toLowerCase();
+      if (ext != '.m3u8') {
+        _showToast('Only .m3u8 playlist files are supported.');
+        return;
       }
+
+      final filePath = picked.path;
+      final raw = picked.bytes != null
+          ? utf8.decode(picked.bytes!)
+          : (filePath != null ? await File(filePath).readAsString() : null);
+      if (raw == null) {
+        _showToast('Could not read the selected playlist file.');
+        return;
+      }
+
+      final parsed = PlaylistIO.parsePlaylistContent(
+        raw,
+        filePath: filePath ?? picked.name,
+      );
+
+      final existingByPath = {for (final t in _library) t.path: t};
+      final newlyAdded = <TrackItem>[];
+      for (final track in parsed.tracks) {
+        if (!existingByPath.containsKey(track.path)) {
+          existingByPath[track.path] = track;
+          newlyAdded.add(track);
+        }
+      }
+
+      final newPlaylist = UserPlaylist(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        name: parsed.name,
+        trackPaths: parsed.tracks.map((t) => t.path).toList(),
+      );
+
+      setState(() {
+        _library = [..._library, ...newlyAdded];
+        _playlists = [..._playlists, newPlaylist];
+        _selectedPlaylistId = newPlaylist.id;
+        _selectedFolderPath = null;
+      });
+      await _persistLibrary();
+
+      if (!mounted) return;
+      _showToast(
+        'Loaded "${newPlaylist.name}" (${newPlaylist.trackPaths.length} songs)',
+      );
+    } catch (_) {
+      _showToast('Could not load the selected playlist file.');
     }
-
-    final newPlaylist = UserPlaylist(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
-      name: parsed.name,
-      trackPaths: parsed.tracks.map((t) => t.path).toList(),
-    );
-
-    setState(() {
-      _library = [..._library, ...newlyAdded];
-      _playlists = [..._playlists, newPlaylist];
-      _selectedPlaylistId = newPlaylist.id;
-    });
-    await _persistLibrary();
-
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Loaded "${newPlaylist.name}" (${newPlaylist.trackPaths.length} songs)',
-        ),
-      ),
-    );
   }
 
   Future<void> _renamePlaylistDialog(UserPlaylist playlist) async {
@@ -2609,127 +2629,171 @@ class _PlayerShellState extends State<PlayerShell> {
             Padding(
               padding: isCompact
                   ? const EdgeInsets.fromLTRB(14, 8, 14, 8)
-                  : const EdgeInsets.fromLTRB(22, 20, 22, 14),
-              child: Row(
-                children: [
-                  Container(
-                    width: isCompact ? 42 : 72,
-                    height: isCompact ? 42 : 72,
-                    decoration: BoxDecoration(
-                      color: colors.isDark ? headerColor : colors.accent,
-                      borderRadius: BorderRadius.circular(8),
-                      boxShadow: [
-                        BoxShadow(
-                          color: colors.isDark
-                              ? Colors.black45
-                              : colors.accent.withValues(alpha: 0.28),
-                          blurRadius: 12,
-                          offset: const Offset(0, 6),
+                  : const EdgeInsets.fromLTRB(18, 16, 18, 12),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isNarrow = constraints.maxWidth < 460;
+                  final iconSize = isCompact ? 42.0 : (isNarrow ? 52.0 : 72.0);
+                  final actionButtons = <Widget>[
+                    IconButton(
+                      tooltip: 'Refresh Folders',
+                      visualDensity: isNarrow
+                          ? VisualDensity.compact
+                          : VisualDensity.standard,
+                      icon: _isRefreshingFolders
+                          ? SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: colors.accent,
+                              ),
+                            )
+                          : Icon(Icons.refresh, color: colors.textSecondary),
+                      onPressed:
+                          _isRefreshingFolders ? null : _refreshWatchedFolders,
+                    ),
+                    if (playlist != null)
+                      IconButton(
+                        tooltip: 'Save Playlist',
+                        visualDensity: isNarrow
+                            ? VisualDensity.compact
+                            : VisualDensity.standard,
+                        icon: Icon(Icons.save_alt, color: colors.textSecondary),
+                        onPressed: () => _savePlaylistToFile(playlist),
+                      ),
+                    if (allViewTracks.isNotEmpty)
+                      IconButton(
+                        tooltip: playlist == null
+                            ? 'Delete All Songs'
+                            : 'Clear Playlist',
+                        visualDensity: isNarrow
+                            ? VisualDensity.compact
+                            : VisualDensity.standard,
+                        icon: Icon(
+                          Icons.delete_sweep_outlined,
+                          color: colors.textSecondary,
                         ),
-                      ],
-                    ),
-                    child: Icon(
-                      playlist != null
-                          ? Icons.queue_music
-                          : (activeFolder != null
-                              ? Icons.folder
-                              : Icons.library_music),
-                      color: Colors.white,
-                      size: isCompact ? 22 : 36,
-                    ),
-                  ),
-                  SizedBox(width: isCompact ? 12 : 18),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (!isCompact)
-                          Text(
-                            playlist != null
-                                ? 'PLAYLIST'
-                                : (activeFolder != null
-                                    ? 'FOLDER • SWIPE TO SWITCH'
-                                    : (_watchedFolders.isNotEmpty
-                                        ? 'MASTER PLAYLIST • SWIPE TO SWITCH'
-                                        : 'LIBRARY')),
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 1.2,
-                              color: colors.textSecondary,
+                        onPressed: _confirmAndClearCurrentView,
+                      ),
+                  ];
+
+                  final playFab = allViewTracks.isNotEmpty
+                      ? FloatingActionButton.small(
+                          heroTag: 'play_all_fab',
+                          backgroundColor: colors.accent,
+                          foregroundColor: colors.accentForeground,
+                          tooltip: 'Play Playlist',
+                          onPressed: () => _playTrack(
+                            allViewTracks.first,
+                            queueSource: allViewTracks,
+                          ),
+                          child: const Icon(Icons.play_arrow, size: 26),
+                        )
+                      : null;
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: iconSize,
+                            height: iconSize,
+                            decoration: BoxDecoration(
+                              color:
+                                  colors.isDark ? headerColor : colors.accent,
+                              borderRadius: BorderRadius.circular(8),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: colors.isDark
+                                      ? Colors.black45
+                                      : colors.accent.withValues(alpha: 0.28),
+                                  blurRadius: 12,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
+                            ),
+                            child: Icon(
+                              playlist != null
+                                  ? Icons.queue_music
+                                  : (activeFolder != null
+                                      ? Icons.folder
+                                      : Icons.library_music),
+                              color: Colors.white,
+                              size: isCompact ? 22 : (isNarrow ? 26 : 36),
                             ),
                           ),
-                        if (!isCompact) const SizedBox(height: 4),
-                        Text(
-                          viewTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: isCompact ? 18 : 28,
-                            fontWeight: FontWeight.w800,
-                            color: colors.textPrimary,
+                          SizedBox(width: isCompact || isNarrow ? 12 : 18),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (!isCompact)
+                                  Text(
+                                    playlist != null
+                                        ? 'PLAYLIST'
+                                        : (activeFolder != null
+                                            ? 'FOLDER • SWIPE TO SWITCH'
+                                            : (_watchedFolders.isNotEmpty
+                                                ? 'MASTER PLAYLIST • SWIPE TO SWITCH'
+                                                : 'LIBRARY')),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 1.2,
+                                      color: colors.textSecondary,
+                                    ),
+                                  ),
+                                if (!isCompact) const SizedBox(height: 2),
+                                Text(
+                                  viewTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize:
+                                        isCompact ? 18 : (isNarrow ? 22 : 28),
+                                    fontWeight: FontWeight.w800,
+                                    color: colors.textPrimary,
+                                  ),
+                                ),
+                                SizedBox(height: isCompact ? 1 : 2),
+                                Text(
+                                  '${allViewTracks.length} songs',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: isCompact ? 11 : 13,
+                                    color: colors.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        SizedBox(height: isCompact ? 1 : 4),
-                        Text(
-                          '${allViewTracks.length} songs',
-                          style: TextStyle(
-                            fontSize: isCompact ? 11 : 13,
-                            color: colors.textSecondary,
-                          ),
+                          if (!isNarrow) ...[
+                            ...actionButtons,
+                            if (playFab != null) ...[
+                              const SizedBox(width: 4),
+                              playFab,
+                            ],
+                          ] else if (playFab != null) ...[
+                            const SizedBox(width: 8),
+                            playFab,
+                          ],
+                        ],
+                      ),
+                      if (isNarrow && actionButtons.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: actionButtons,
                         ),
                       ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Refresh Folders',
-                    icon: _isRefreshingFolders
-                        ? SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: colors.accent,
-                            ),
-                          )
-                        : Icon(Icons.refresh, color: colors.textSecondary),
-                    onPressed:
-                        _isRefreshingFolders ? null : _refreshWatchedFolders,
-                  ),
-                  const SizedBox(width: 4),
-                  if (playlist != null) ...[
-                    IconButton(
-                      tooltip: 'Save Playlist',
-                      icon: Icon(Icons.save_alt, color: colors.textSecondary),
-                      onPressed: () => _savePlaylistToFile(playlist),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  if (allViewTracks.isNotEmpty) ...[
-                    IconButton(
-                      tooltip: playlist == null
-                          ? 'Delete All Songs'
-                          : 'Clear Playlist',
-                      icon: Icon(
-                        Icons.delete_sweep_outlined,
-                        color: colors.textSecondary,
-                      ),
-                      onPressed: _confirmAndClearCurrentView,
-                    ),
-                    const SizedBox(width: 4),
-                    FloatingActionButton.small(
-                      heroTag: 'play_all_fab',
-                      backgroundColor: colors.accent,
-                      foregroundColor: colors.accentForeground,
-                      tooltip: 'Play Playlist',
-                      onPressed: () => _playTrack(
-                        allViewTracks.first,
-                        queueSource: allViewTracks,
-                      ),
-                      child: const Icon(Icons.play_arrow, size: 26),
-                    ),
-                  ],
-                ],
+                    ],
+                  );
+                },
               ),
             ),
             Padding(
