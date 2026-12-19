@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -163,7 +164,10 @@ class _PlayerShellState extends State<PlayerShell> {
   // Library & Playlists
   List<TrackItem> _library = [];
   List<UserPlaylist> _playlists = [];
-  String? _selectedPlaylistId; // null => "All Songs"
+  List<String> _watchedFolders = [];
+  bool _isRefreshingFolders = false;
+  String? _selectedPlaylistId; // null => "All Songs" or selected folder
+  String? _selectedFolderPath; // null => "All Songs" (Master Playlist)
   String? _selectedArtist;
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
@@ -320,6 +324,7 @@ class _PlayerShellState extends State<PlayerShell> {
     setState(() {
       _library = saved.tracks;
       _playlists = saved.playlists;
+      _watchedFolders = List<String>.from(saved.watchedFolders);
       _queue = List<TrackItem>.from(_library);
     });
     widget.onThemeLoaded?.call(
@@ -332,6 +337,7 @@ class _PlayerShellState extends State<PlayerShell> {
     await _storage.saveLibrary(
       _library,
       _playlists,
+      watchedFolders: _watchedFolders,
       themeMode: mode == ThemeMode.light ? 'light' : 'dark',
     );
   }
@@ -366,15 +372,23 @@ class _PlayerShellState extends State<PlayerShell> {
     return null;
   }
 
+  List<TrackItem> _tracksInFolder(String folderPath) {
+    return _library.where((t) => p.isWithin(folderPath, t.path)).toList();
+  }
+
   List<TrackItem> get _tracksInSelectedView {
     final playlist = _selectedPlaylist;
-    if (playlist == null) return _library;
-
-    final byPath = {for (final track in _library) track.path: track};
-    return playlist.trackPaths
-        .map((path) => byPath[path])
-        .whereType<TrackItem>()
-        .toList();
+    if (playlist != null) {
+      final byPath = {for (final track in _library) track.path: track};
+      return playlist.trackPaths
+          .map((path) => byPath[path])
+          .whereType<TrackItem>()
+          .toList();
+    }
+    if (_selectedFolderPath != null) {
+      return _tracksInFolder(_selectedFolderPath!);
+    }
+    return _library;
   }
 
   List<TrackItem> get _filteredTracks {
@@ -416,40 +430,229 @@ class _PlayerShellState extends State<PlayerShell> {
     }
   }
 
-  Future<void> _pickMusicFolder({String? targetPlaylistId}) async {
+  Future<List<String>> _scanAudioFilesInDirectory(Directory dir) async {
+    final paths = <String>[];
+    if (!await dir.exists()) return paths;
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is File &&
+          _audioExtensions.contains(p.extension(entity.path).toLowerCase())) {
+        paths.add(entity.path);
+      }
+    }
+    paths.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return paths;
+  }
+
+  Future<void> _openManageFoldersDialog({String? targetPlaylistId}) async {
     if (Platform.isAndroid && !await _requestAndroidStoragePermission()) {
-      _showToast('Storage permission needed to import a music folder.');
+      _showToast('Storage permission needed to import music folders.');
+      return;
+    }
+    if (!mounted) return;
+
+    final pendingFolders = List<String>.from(_watchedFolders);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Music Folders'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Add multiple folders to rotate between them and sync with All Songs.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppThemeColors.of(ctx).textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (pendingFolders.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text('No folders added yet.'),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: pendingFolders.length,
+                      itemBuilder: (ctx, i) {
+                        final folder = pendingFolders[i];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.folder_outlined, size: 20),
+                          title: Text(
+                            p.basename(folder),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            folder,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Remove folder',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              setDialogState(() {
+                                pendingFolders.removeAt(i);
+                              });
+                            },
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final dirPath = await FilePicker.platform.getDirectoryPath(
+                        dialogTitle: 'Select Music Folder',
+                      );
+                      if (dirPath != null &&
+                          !pendingFolders.contains(dirPath)) {
+                        setDialogState(() {
+                          pendingFolders.add(dirPath);
+                        });
+                      }
+                    } catch (_) {
+                      _showToast('Storage permission error while picking folder.');
+                    }
+                  },
+                  icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+                  label: const Text('Add Folder'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Sync Folders'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    setState(() {
+      _watchedFolders = pendingFolders;
+      if (_selectedFolderPath != null &&
+          !_watchedFolders.contains(_selectedFolderPath)) {
+        _selectedFolderPath = null;
+      }
+    });
+
+    if (pendingFolders.isEmpty) {
+      await _persistLibrary();
       return;
     }
 
+    setState(() => _isRefreshingFolders = true);
     try {
-      final dirPath = await FilePicker.platform.getDirectoryPath(
-        dialogTitle: 'Select Music Folder',
-      );
-      if (dirPath == null) return;
-
-      final dir = Directory(dirPath);
-      if (!await dir.exists()) return;
-
-      final paths = <String>[];
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
-        if (entity is File &&
-            _audioExtensions.contains(p.extension(entity.path).toLowerCase())) {
-          paths.add(entity.path);
-        }
+      final allPaths = <String>[];
+      for (final folderPath in pendingFolders) {
+        allPaths.addAll(await _scanAudioFilesInDirectory(Directory(folderPath)));
       }
-      paths.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-      await _importAudioPaths(paths, targetPlaylistId: targetPlaylistId);
+      final addedCount = await _importAudioPaths(
+        allPaths,
+        targetPlaylistId: targetPlaylistId,
+      );
+      if (mounted) {
+        _showToast(
+          addedCount > 0
+              ? 'Synced ${pendingFolders.length} folder${pendingFolders.length == 1 ? '' : 's'} ($addedCount new song${addedCount == 1 ? '' : 's'}).'
+              : 'Synced ${pendingFolders.length} folder${pendingFolders.length == 1 ? '' : 's'}.',
+        );
+      }
     } catch (_) {
-      _showToast('Storage permission error while reading folder.');
+      if (mounted) {
+        _showToast('Storage permission error while scanning folders.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshingFolders = false);
+      }
     }
   }
 
-  Future<void> _importAudioPaths(
+  void _rotateFolderView(int delta) {
+    if (_watchedFolders.isEmpty) return;
+    final views = <String?>[null, ..._watchedFolders];
+    final currentIndex =
+        _selectedPlaylistId != null ? 0 : views.indexOf(_selectedFolderPath);
+    final safeIndex = currentIndex < 0 ? 0 : currentIndex;
+    final nextIndex = (safeIndex + delta + views.length) % views.length;
+    setState(() {
+      _selectedPlaylistId = null;
+      _selectedFolderPath = views[nextIndex];
+    });
+  }
+
+  Future<void> _refreshWatchedFolders() async {
+    if (_isRefreshingFolders) return;
+    if (Platform.isAndroid && !await _requestAndroidStoragePermission()) {
+      _showToast('Storage permission needed to refresh music folders.');
+      return;
+    }
+
+    final foldersToScan = _watchedFolders.isNotEmpty
+        ? List<String>.from(_watchedFolders)
+        : _library.map((t) => p.dirname(t.path)).toSet().toList();
+
+    if (foldersToScan.isEmpty) {
+      _showToast('No folders to refresh. Import a folder first.');
+      return;
+    }
+
+    setState(() => _isRefreshingFolders = true);
+    try {
+      final allPaths = <String>[];
+      for (final folderPath in foldersToScan) {
+        allPaths.addAll(await _scanAudioFilesInDirectory(Directory(folderPath)));
+      }
+      final addedCount = await _importAudioPaths(
+        allPaths,
+        targetPlaylistId: _selectedPlaylistId,
+      );
+      if (mounted) {
+        _showToast(
+          addedCount > 0
+              ? 'Added $addedCount new song${addedCount == 1 ? '' : 's'}.'
+              : 'Library is up to date.',
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        _showToast('Storage permission error while refreshing folders.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshingFolders = false);
+      }
+    }
+  }
+
+  Future<int> _importAudioPaths(
     List<String> paths, {
     String? targetPlaylistId,
   }) async {
-    if (paths.isEmpty) return;
+    if (paths.isEmpty) return 0;
 
     final existingByPath = {for (final t in _library) t.path: t};
     final newlyAdded = <TrackItem>[];
@@ -480,6 +683,7 @@ class _PlayerShellState extends State<PlayerShell> {
     });
 
     await _persistLibrary();
+    return newlyAdded.length;
   }
 
   Future<void> _createPlaylistDialog() async {
@@ -508,30 +712,46 @@ class _PlayerShellState extends State<PlayerShell> {
   }
 
   Future<void> _savePlaylistToFile(UserPlaylist playlist) async {
-    final safeFileName =
-        playlist.name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
-    final outputPath = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save Playlist',
-      fileName: '${safeFileName.isEmpty ? 'playlist' : safeFileName}.m3u8',
-      type: FileType.custom,
-      allowedExtensions: const ['m3u8', 'm3u', 'json'],
-    );
-    if (outputPath == null) return;
+    try {
+      final safeFileName =
+          playlist.name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
+      final baseName = safeFileName.isEmpty ? 'playlist' : safeFileName;
+      final tracksByPath = {for (final t in _library) t.path: t};
 
-    final tracksByPath = {for (final t in _library) t.path: t};
-    final isJson = p.extension(outputPath).toLowerCase() == '.json';
-    final content = isJson
-        ? PlaylistIO.serializeJson(playlist, tracksByPath)
-        : PlaylistIO.serializeM3u(playlist, tracksByPath);
+      if (Platform.isAndroid || Platform.isIOS) {
+        final content = PlaylistIO.serializeM3u(playlist, tracksByPath);
+        final bytes = Uint8List.fromList(utf8.encode(content));
+        final outputPath = await FilePicker.platform.saveFile(
+          dialogTitle: 'Save Playlist',
+          fileName: '$baseName.m3u8',
+          type: FileType.any,
+          bytes: bytes,
+        );
+        if (outputPath == null) return;
+        _showToast('Saved "${playlist.name}"');
+        return;
+      }
 
-    await File(outputPath).writeAsString(content);
+      final outputPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save Playlist',
+        fileName: '$baseName.m3u8',
+        type: FileType.custom,
+        allowedExtensions: const ['m3u8', 'm3u', 'json'],
+      );
+      if (outputPath == null) return;
 
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Saved "${playlist.name}" to ${p.basename(outputPath)}'),
-      ),
-    );
+      final isJson = p.extension(outputPath).toLowerCase() == '.json';
+      final content = isJson
+          ? PlaylistIO.serializeJson(playlist, tracksByPath)
+          : PlaylistIO.serializeM3u(playlist, tracksByPath);
+
+      await File(outputPath).writeAsString(content);
+
+      if (!mounted) return;
+      _showToast('Saved "${playlist.name}" to ${p.basename(outputPath)}');
+    } catch (_) {
+      _showToast('Could not save playlist to the selected location.');
+    }
   }
 
   Future<void> _loadPlaylistFromFile() async {
@@ -1023,46 +1243,71 @@ class _PlayerShellState extends State<PlayerShell> {
     return '$m:$s';
   }
 
+  Future<void> _handleAndroidBackPress(bool isMobile) async {
+    if (_expandLyrics) {
+      setState(() => _expandLyrics = false);
+      return;
+    }
+    if (isMobile && _mobileTabIndex != 0) {
+      setState(() => _mobileTabIndex = 0);
+      return;
+    }
+    if (Platform.isAndroid) {
+      try {
+        await _mediaNotificationChannel.invokeMethod('moveToBackground');
+      } catch (_) {
+        // Ignore if platform channel is unavailable.
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final isMobile = size.width < 900 || size.height < 520;
-    if (isMobile) {
-      return _buildMobileScaffold();
-    }
-
-    return Scaffold(
-      body: Column(
-        children: [
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-              child: Row(
-                children: [
-                  _buildSidebar(),
-                  const SizedBox(width: 8),
-                  if (!_expandLyrics) ...[
-                    if (_showLyricsPanel) ...[
-                      Expanded(flex: 5, child: _buildLyricsStageWidget()),
-                      const SizedBox(width: 8),
-                    ],
-                    Expanded(
-                      flex: 4,
-                      child: switch (_desktopView) {
-                        'artists' => _buildArtistsView(),
-                        'search' => _buildSearchView(),
-                        _ => _buildMainPlaylistView(),
-                      },
+    final content = isMobile
+        ? _buildMobileScaffold()
+        : Scaffold(
+            body: Column(
+              children: [
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                    child: Row(
+                      children: [
+                        _buildSidebar(),
+                        const SizedBox(width: 8),
+                        if (!_expandLyrics) ...[
+                          if (_showLyricsPanel) ...[
+                            Expanded(flex: 5, child: _buildLyricsStageWidget()),
+                            const SizedBox(width: 8),
+                          ],
+                          Expanded(
+                            flex: 4,
+                            child: switch (_desktopView) {
+                              'artists' => _buildArtistsView(),
+                              'search' => _buildSearchView(),
+                              _ => _buildMainPlaylistView(),
+                            },
+                          ),
+                        ] else
+                          Expanded(child: _buildLyricsStageWidget()),
+                      ],
                     ),
-                  ] else
-                    Expanded(child: _buildLyricsStageWidget()),
-                ],
-              ),
+                  ),
+                ),
+                _buildBottomPlayerBar(),
+              ],
             ),
-          ),
-          _buildBottomPlayerBar(),
-        ],
-      ),
+          );
+
+    return PopScope(
+      canPop: !Platform.isAndroid,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(_handleAndroidBackPress(isMobile));
+      },
+      child: content,
     );
   }
 
@@ -2082,13 +2327,14 @@ class _PlayerShellState extends State<PlayerShell> {
                   ActionChip(
                     avatar: Icon(Icons.folder_open, size: 16, color: colors.accent),
                     label: Text(
-                      'Add Folder',
+                      'Add Folders',
                       style: TextStyle(fontSize: 12, color: colors.textPrimary),
                     ),
                     backgroundColor: colors.elevatedSurface,
                     side: BorderSide(color: colors.panelBorder),
-                    onPressed: () =>
-                        _pickMusicFolder(targetPlaylistId: _selectedPlaylistId),
+                    onPressed: () => _openManageFoldersDialog(
+                      targetPlaylistId: _selectedPlaylistId,
+                    ),
                   ),
                   ActionChip(
                     avatar: Icon(Icons.playlist_add_check, size: 16, color: colors.accent),
@@ -2099,6 +2345,17 @@ class _PlayerShellState extends State<PlayerShell> {
                     backgroundColor: colors.elevatedSurface,
                     side: BorderSide(color: colors.panelBorder),
                     onPressed: _loadPlaylistFromFile,
+                  ),
+                  ActionChip(
+                    avatar: Icon(Icons.refresh, size: 16, color: colors.accent),
+                    label: Text(
+                      'Refresh Folders',
+                      style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                    ),
+                    backgroundColor: colors.elevatedSurface,
+                    side: BorderSide(color: colors.panelBorder),
+                    onPressed:
+                        _isRefreshingFolders ? null : _refreshWatchedFolders,
                   ),
                 ],
               ),
@@ -2113,15 +2370,50 @@ class _PlayerShellState extends State<PlayerShell> {
                     title: 'All Songs',
                     subtitle: '${_library.length} tracks',
                     icon: Icons.queue_music,
-                    selected:
-                        _desktopView == 'songs' && _selectedPlaylistId == null,
+                    selected: _desktopView == 'songs' &&
+                        _selectedPlaylistId == null &&
+                        _selectedFolderPath == null,
                     onTap: () => setState(() {
                       _selectedPlaylistId = null;
+                      _selectedFolderPath = null;
                       _desktopView = 'songs';
                       _expandLyrics = false;
                       if (expandWidth) _mobileTabIndex = 0;
                     }),
                   ),
+                  if (_watchedFolders.isNotEmpty) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                      child: Text(
+                        'FOLDERS',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.1,
+                          color: colors.textMuted,
+                        ),
+                      ),
+                    ),
+                    ..._watchedFolders.map((folderPath) {
+                      final selected = _desktopView == 'songs' &&
+                          _selectedPlaylistId == null &&
+                          _selectedFolderPath == folderPath;
+                      final count = _tracksInFolder(folderPath).length;
+                      return _buildSidebarNavTile(
+                        title: p.basename(folderPath),
+                        subtitle: '$count songs',
+                        icon: Icons.folder_outlined,
+                        selected: selected,
+                        onTap: () => setState(() {
+                          _selectedPlaylistId = null;
+                          _selectedFolderPath = folderPath;
+                          _desktopView = 'songs';
+                          _expandLyrics = false;
+                          if (expandWidth) _mobileTabIndex = 0;
+                        }),
+                      );
+                    }),
+                  ],
                   if (!expandWidth) ...[
                     _buildSidebarNavTile(
                       title: 'Artists',
@@ -2181,6 +2473,7 @@ class _PlayerShellState extends State<PlayerShell> {
                         selected: selected,
                         onTap: () => setState(() {
                           _selectedPlaylistId = playlist.id;
+                          _selectedFolderPath = null;
                           _desktopView = 'songs';
                           _expandLyrics = false;
                           if (expandWidth) _mobileTabIndex = 0;
@@ -2272,7 +2565,9 @@ class _PlayerShellState extends State<PlayerShell> {
     final colors = AppThemeColors.of(context);
     final isCompact = MediaQuery.sizeOf(context).height < 520;
     final playlist = _selectedPlaylist;
-    final viewTitle = playlist?.name ?? 'All Songs';
+    final activeFolder = playlist == null ? _selectedFolderPath : null;
+    final viewTitle = playlist?.name ??
+        (activeFolder != null ? p.basename(activeFolder) : 'All Songs');
     final tracks = _filteredTracks;
     final allViewTracks = _tracksInSelectedView;
     final headerColor = _colorForKey(viewTitle);
@@ -2280,7 +2575,16 @@ class _PlayerShellState extends State<PlayerShell> {
         ? headerColor.withValues(alpha: 0.75)
         : Color.lerp(headerColor, colors.accent, 0.45)!.withValues(alpha: 0.22);
 
-    return Material(
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: _watchedFolders.isEmpty
+          ? null
+          : (details) {
+              final velocity = details.primaryVelocity ?? 0;
+              if (velocity.abs() < 150) return;
+              _rotateFolderView(velocity < 0 ? 1 : -1);
+            },
+      child: Material(
       color: colors.panelBackground,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
@@ -2325,7 +2629,11 @@ class _PlayerShellState extends State<PlayerShell> {
                       ],
                     ),
                     child: Icon(
-                      playlist == null ? Icons.library_music : Icons.queue_music,
+                      playlist != null
+                          ? Icons.queue_music
+                          : (activeFolder != null
+                              ? Icons.folder
+                              : Icons.library_music),
                       color: Colors.white,
                       size: isCompact ? 22 : 36,
                     ),
@@ -2337,7 +2645,13 @@ class _PlayerShellState extends State<PlayerShell> {
                       children: [
                         if (!isCompact)
                           Text(
-                            playlist == null ? 'LIBRARY' : 'PLAYLIST',
+                            playlist != null
+                                ? 'PLAYLIST'
+                                : (activeFolder != null
+                                    ? 'FOLDER • SWIPE TO SWITCH'
+                                    : (_watchedFolders.isNotEmpty
+                                        ? 'MASTER PLAYLIST • SWIPE TO SWITCH'
+                                        : 'LIBRARY')),
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.bold,
@@ -2367,6 +2681,22 @@ class _PlayerShellState extends State<PlayerShell> {
                       ],
                     ),
                   ),
+                  IconButton(
+                    tooltip: 'Refresh Folders',
+                    icon: _isRefreshingFolders
+                        ? SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: colors.accent,
+                            ),
+                          )
+                        : Icon(Icons.refresh, color: colors.textSecondary),
+                    onPressed:
+                        _isRefreshingFolders ? null : _refreshWatchedFolders,
+                  ),
+                  const SizedBox(width: 4),
                   if (playlist != null) ...[
                     IconButton(
                       tooltip: 'Save Playlist',
@@ -2442,6 +2772,36 @@ class _PlayerShellState extends State<PlayerShell> {
                 ],
               ),
             ),
+            if (playlist == null && _watchedFolders.isNotEmpty)
+              SizedBox(
+                height: 40,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: const Text('All Songs'),
+                        selected: _selectedFolderPath == null,
+                        onSelected: (_) =>
+                            setState(() => _selectedFolderPath = null),
+                      ),
+                    ),
+                    ..._watchedFolders.map(
+                      (folder) => Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(p.basename(folder)),
+                          selected: _selectedFolderPath == folder,
+                          onSelected: (_) =>
+                              setState(() => _selectedFolderPath = folder),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Divider(height: 1, color: colors.divider),
             Expanded(
               child: tracks.isEmpty
@@ -2456,6 +2816,7 @@ class _PlayerShellState extends State<PlayerShell> {
           ],
         ),
       ),
+    ),
     );
   }
 
@@ -2709,10 +3070,11 @@ class _PlayerShellState extends State<PlayerShell> {
                   label: const Text('Add Music Files'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: () =>
-                      _pickMusicFolder(targetPlaylistId: _selectedPlaylistId),
+                  onPressed: () => _openManageFoldersDialog(
+                    targetPlaylistId: _selectedPlaylistId,
+                  ),
                   icon: const Icon(Icons.folder_open, size: 18),
-                  label: const Text('Import Folder'),
+                  label: const Text('Import Folders'),
                 ),
               ],
             ),

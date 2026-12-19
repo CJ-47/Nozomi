@@ -143,6 +143,10 @@ class MainActivity : FlutterActivity() {
                         cancelMediaNotification()
                         result.success(null)
                     }
+                    "moveToBackground" -> {
+                        moveTaskToBack(true)
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }

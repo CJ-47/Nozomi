@@ -104,11 +104,13 @@ class InMemoryLibraryStorage extends LibraryStorage {
   Future<void> saveLibrary(
     List<TrackItem> tracks,
     List<UserPlaylist> playlists, {
+    List<String> watchedFolders = const [],
     String? themeMode,
   }) async {
     state = LibraryState(
       tracks: tracks,
       playlists: playlists,
+      watchedFolders: watchedFolders,
       themeMode: themeMode ?? state.themeMode,
     );
   }
@@ -741,6 +743,152 @@ void main() {
 
       final sidecar = await ArtworkService.extractArtwork(wavFile.path);
       expect(sidecar, Uint8List.fromList([1, 2, 3, 4]));
+    });
+  });
+
+  group('Refresh Folders', () {
+    late Directory musicDir;
+    late File existingFile;
+
+    setUp(() async {
+      musicDir = await Directory.systemTemp.createTemp('nozomi_refresh_test_');
+      existingFile = File(p.join(musicDir.path, 'Existing Song.mp3'));
+      await existingFile.writeAsBytes([1, 2, 3]);
+    });
+
+    tearDown(() async {
+      try {
+        if (await musicDir.exists()) {
+          await musicDir.delete(recursive: true);
+        }
+      } catch (_) {}
+    });
+
+    testWidgets('scans watched folders for newly added tracks', (tester) async {
+      final fakePlayer = FakeAudioPlayerAdapter();
+      final storage = InMemoryLibraryStorage(
+        state: LibraryState(
+          tracks: [
+            TrackItem(
+              path: existingFile.path,
+              title: 'Existing Song',
+              artist: 'Artist A',
+            ),
+          ],
+          playlists: const [],
+          watchedFolders: [musicDir.path],
+        ),
+      );
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        SpotifyLyricsApp(
+          playerAdapter: fakePlayer,
+          storage: storage,
+          lyricsService: LyricsService(storage: storage),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Existing Song'), findsOneWidget);
+      expect(find.text('Brand New Song'), findsNothing);
+
+      // Add a new audio file to the watched folder after app start.
+      await tester.runAsync(() async {
+        final newFile = File(p.join(musicDir.path, 'Brand New Song.flac'));
+        await newFile.writeAsBytes([4, 5, 6]);
+      });
+
+      await tester.tap(find.byTooltip('Refresh Folders'));
+      await tester.pump();
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        if (find.text('Brand New Song').evaluate().isNotEmpty) break;
+      }
+
+      expect(find.text('Brand New Song'), findsOneWidget);
+      expect(storage.state.watchedFolders, [musicDir.path]);
+    });
+
+    testWidgets('swiping playlist screen rotates between Master Playlist and folders',
+        (tester) async {
+      late File songA;
+      late File songB;
+      final folderA = Directory(p.join(musicDir.path, 'FolderA'));
+      final folderB = Directory(p.join(musicDir.path, 'FolderB'));
+      await tester.runAsync(() async {
+        await folderA.create();
+        await folderB.create();
+        songA = File(p.join(folderA.path, 'Alpha Song.mp3'));
+        songB = File(p.join(folderB.path, 'Beta Song.mp3'));
+        await songA.writeAsBytes([1, 2, 3]);
+        await songB.writeAsBytes([4, 5, 6]);
+      });
+
+      final fakePlayer = FakeAudioPlayerAdapter();
+      final storage = InMemoryLibraryStorage(
+        state: LibraryState(
+          tracks: [
+            TrackItem(path: songA.path, title: 'Alpha Song', artist: 'A'),
+            TrackItem(path: songB.path, title: 'Beta Song', artist: 'B'),
+          ],
+          playlists: const [],
+          watchedFolders: [folderA.path, folderB.path],
+        ),
+      );
+
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        SpotifyLyricsApp(
+          playerAdapter: fakePlayer,
+          storage: storage,
+          lyricsService: LyricsService(storage: storage),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Master Playlist shows both tracks.
+      expect(find.text('Alpha Song'), findsOneWidget);
+      expect(find.text('Beta Song'), findsOneWidget);
+
+      // Swipe left -> FolderA only.
+      await tester.fling(
+        find.text('MASTER PLAYLIST • SWIPE TO SWITCH'),
+        const Offset(-300, 0),
+        800,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha Song'), findsOneWidget);
+      expect(find.text('Beta Song'), findsNothing);
+
+      // Swipe left -> FolderB only.
+      await tester.fling(
+        find.text('FOLDER • SWIPE TO SWITCH'),
+        const Offset(-300, 0),
+        800,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha Song'), findsNothing);
+      expect(find.text('Beta Song'), findsOneWidget);
+
+      // Swipe left -> wraps back to Master Playlist.
+      await tester.fling(
+        find.text('FOLDER • SWIPE TO SWITCH'),
+        const Offset(-300, 0),
+        800,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha Song'), findsOneWidget);
+      expect(find.text('Beta Song'), findsOneWidget);
     });
   });
 }

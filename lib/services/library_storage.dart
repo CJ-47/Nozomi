@@ -8,11 +8,13 @@ import '../models/player_models.dart';
 class LibraryState {
   final List<TrackItem> tracks;
   final List<UserPlaylist> playlists;
+  final List<String> watchedFolders;
   final String themeMode;
 
   const LibraryState({
     required this.tracks,
     required this.playlists,
+    this.watchedFolders = const [],
     this.themeMode = 'dark',
   });
 }
@@ -70,11 +72,17 @@ class LibraryStorage {
           .map(UserPlaylist.fromJson)
           .toList();
 
+      final watchedFolders =
+          (decoded['watchedFolders'] as List<dynamic>? ?? const [])
+              .whereType<String>()
+              .toList();
+
       final themeMode = decoded['themeMode'] == 'light' ? 'light' : 'dark';
 
       return LibraryState(
         tracks: tracks,
         playlists: playlists,
+        watchedFolders: watchedFolders,
         themeMode: themeMode,
       );
     } catch (_) {
@@ -85,6 +93,7 @@ class LibraryStorage {
   Future<void> saveLibrary(
     List<TrackItem> tracks,
     List<UserPlaylist> playlists, {
+    List<String> watchedFolders = const [],
     String? themeMode,
   }) async {
     final base = await _getBaseDir();
@@ -92,6 +101,7 @@ class LibraryStorage {
     final payload = jsonEncode({
       'tracks': tracks.map((t) => t.toJson()).toList(),
       'playlists': playlists.map((pl) => pl.toJson()).toList(),
+      'watchedFolders': watchedFolders,
       if (themeMode != null) 'themeMode': themeMode,
     });
     final file = await _libraryFile;
